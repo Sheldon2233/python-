@@ -7,8 +7,16 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import matplotlib
-matplotlib.rcParams['font.sans-serif'] = ['SimHei', 'DejaVu Sans']
+from matplotlib import font_manager
+
+# 配置中文字体
+font_path = '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc'
+prop = font_manager.FontProperties(fname=font_path)
+font_manager.fontManager.addfont(font_path)
+matplotlib.rcParams['font.family'] = prop.get_name()
 matplotlib.rcParams['axes.unicode_minus'] = False
+# 负号用 ASCII 连字符替代，避免字体缺字符警告
+plt.rcParams['axes.unicode_minus'] = False
 
 # ==========================================
 # 1. 准备并预处理西瓜数据集3.0
@@ -35,303 +43,262 @@ data = [
 columns = ['色泽', '根蒂', '敲声', '纹理', '脐部', '触感', '密度', '含糖率', '好瓜']
 df = pd.DataFrame(data, columns=columns)
 
-# 离散特征编码（独热编码）
+# 离散特征独热编码
 categorical_cols = ['色泽', '根蒂', '敲声', '纹理', '脐部', '触感']
-continuous_cols = ['密度', '含糖率']
+continuous_cols  = ['密度', '含糖率']
 
-df_encoded = pd.get_dummies(df[categorical_cols], prefix=categorical_cols)
-df_continuous = df[continuous_cols].copy()
+df_encoded   = pd.get_dummies(df[categorical_cols], prefix=categorical_cols)
+df_continous = df[continuous_cols].copy()
 
-# 连续特征归一化到 [0,1]
+# 连续特征归一化到 [0, 1]
 for col in continuous_cols:
-    col_min = df_continuous[col].min()
-    col_max = df_continuous[col].max()
-    df_continuous[col] = (df_continuous[col] - col_min) / (col_max - col_min)
+    vmin, vmax = df_continous[col].min(), df_continous[col].max()
+    df_continous[col] = (df_continous[col] - vmin) / (vmax - vmin)
 
-X = np.hstack([df_encoded.values.astype(float), df_continuous.values])
+X = np.hstack([df_encoded.values.astype(float), df_continous.values])
 y = df['好瓜'].values.reshape(-1, 1).astype(float)
 
 n_samples, n_features = X.shape
-print(f"样本数: {n_samples}, 特征数: {n_features}")
-print(f"正样本数: {y.sum().astype(int)}, 负样本数: {(1 - y).sum().astype(int)}")
+print(f"样本数: {n_samples}, 特征维度: {n_features}")
+print(f"正样本(好瓜): {int(y.sum())}  负样本(坏瓜): {int((1-y).sum())}")
 
 
 # ==========================================
-# 2. 神经网络组件
+# 2. 神经网络基础组件
 # ==========================================
 
 def sigmoid(x):
     return 1.0 / (1.0 + np.exp(-np.clip(x, -500, 500)))
 
+def sigmoid_deriv(out):
+    """sigmoid导数: f'= f(1-f)"""
+    return out * (1.0 - out)
 
-def sigmoid_deriv(output):
-    """sigmoid导数: f'(x) = f(x)(1 - f(x))"""
-    return output * (1.0 - output)
-
-
-def init_weights(n_input, n_hidden, n_output, seed=42):
-    """随机初始化权重和偏置到 [-0.5, 0.5]"""
+def init_weights(n_in, n_hid, n_out, seed=42):
+    """权重和偏置均匀初始化到 [-0.5, 0.5]"""
     rng = np.random.RandomState(seed)
-    W1 = rng.uniform(-0.5, 0.5, (n_input, n_hidden))   # 输入层→隐藏层权重
-    b1 = rng.uniform(-0.5, 0.5, (1, n_hidden))          # 隐藏层偏置
-    W2 = rng.uniform(-0.5, 0.5, (n_hidden, n_output))   # 隐藏层→输出层权重
-    b2 = rng.uniform(-0.5, 0.5, (1, n_output))          # 输出层偏置
+    W1 = rng.uniform(-0.5, 0.5, (n_in,  n_hid))
+    b1 = rng.uniform(-0.5, 0.5, (1,     n_hid))
+    W2 = rng.uniform(-0.5, 0.5, (n_hid, n_out))
+    b2 = rng.uniform(-0.5, 0.5, (1,     n_out))
     return W1, b1, W2, b2
 
-
 def forward(x, W1, b1, W2, b2):
-    """前向传播，返回隐藏层和输出层激活值"""
-    z1 = x @ W1 + b1
-    h = sigmoid(z1)
-    z2 = h @ W2 + b2
-    o = sigmoid(z2)
+    h = sigmoid(x @ W1 + b1)
+    o = sigmoid(h @ W2 + b2)
     return h, o
 
-
-def compute_loss(y_true, y_pred):
-    """均方误差 MSE"""
+def mse(y_true, y_pred):
     return 0.5 * np.mean(np.sum((y_true - y_pred) ** 2, axis=1))
 
 
 # ==========================================
-# 3. 标准BP算法（逐样本更新）
+# 3. 标准BP算法（逐样本更新权重）
 # ==========================================
 
 def standard_bp(X, y, n_hidden=5, lr=0.1, max_epochs=5000, seed=42):
     """
-    标准BP算法（随机梯度下降）
-    每处理一个样本就更新一次权重
+    标准BP：每输入一个样本即计算梯度并更新权重。
+    对应《机器学习》(周志华) 式(5.11)-(5.14)
     """
-    n_input = X.shape[1]
-    n_output = y.shape[1]
-    W1, b1, W2, b2 = init_weights(n_input, n_hidden, n_output, seed)
-
-    loss_history = []
+    W1, b1, W2, b2 = init_weights(X.shape[1], n_hidden, y.shape[1], seed)
+    loss_hist = []
 
     for epoch in range(max_epochs):
-        # 随机打乱样本顺序
-        idx = np.random.RandomState(epoch).permutation(len(X))
+        perm = np.random.RandomState(epoch).permutation(len(X))
+        for i in perm:
+            xi = X[i:i+1]        # (1, d)
+            yi = y[i:i+1]        # (1, 1)
 
-        for i in idx:
-            xi = X[i:i+1]   # shape (1, n_features)
-            yi = y[i:i+1]   # shape (1, 1)
-
-            # 前向传播
             h, o = forward(xi, W1, b1, W2, b2)
 
-            # 输出层误差项 δ_k = o_k(1 - o_k)(y_k - o_k)
-            delta_o = sigmoid_deriv(o) * (yi - o)         # (1, n_output)
+            # 输出层残差 δ_k = ô_k(1-ô_k)(y_k - ô_k)
+            g = sigmoid_deriv(o) * (yi - o)          # (1, n_out)
+            # 隐藏层残差 δ_h = b̂_h(1-b̂_h) Σ_k w_hk δ_k
+            e = sigmoid_deriv(h) * (g @ W2.T)        # (1, n_hid)
 
-            # 隐藏层误差项 δ_h = b_h(1 - b_h) * sum_k(w_hk * δ_k)
-            delta_h = sigmoid_deriv(h) * (delta_o @ W2.T)  # (1, n_hidden)
+            W2 += lr * h.T @ g
+            b2 += lr * g
+            W1 += lr * xi.T @ e
+            b1 += lr * e
 
-            # 更新权重和偏置
-            W2 += lr * h.T @ delta_o
-            b2 += lr * delta_o
-            W1 += lr * xi.T @ delta_h
-            b1 += lr * delta_h
-
-        # 每轮结束计算全量损失
         _, o_all = forward(X, W1, b1, W2, b2)
-        loss = compute_loss(y, o_all)
-        loss_history.append(loss)
+        loss_hist.append(mse(y, o_all))
 
-    return W1, b1, W2, b2, loss_history
+    return W1, b1, W2, b2, loss_hist
 
 
 # ==========================================
-# 4. 累积BP算法（批量更新）
+# 4. 累积BP算法（全样本累积后统一更新）
 # ==========================================
 
 def cumulative_bp(X, y, n_hidden=5, lr=0.1, max_epochs=5000, seed=42):
     """
-    累积BP算法（批量梯度下降）
-    遍历所有样本后累积梯度，再统一更新权重
+    累积BP：先对所有样本求梯度的均值，再更新一次权重。
+    对应《机器学习》(周志华) 式(5.15)
     """
-    n_input = X.shape[1]
-    n_output = y.shape[1]
-    W1, b1, W2, b2 = init_weights(n_input, n_hidden, n_output, seed)
-
-    loss_history = []
+    W1, b1, W2, b2 = init_weights(X.shape[1], n_hidden, y.shape[1], seed)
+    loss_hist = []
 
     for epoch in range(max_epochs):
-        # 前向传播（全量）
         h, o = forward(X, W1, b1, W2, b2)
+        loss_hist.append(mse(y, o))
 
-        # 计算全量损失
-        loss = compute_loss(y, o)
-        loss_history.append(loss)
+        g = sigmoid_deriv(o) * (y - o)              # (N, n_out)
+        e = sigmoid_deriv(h) * (g @ W2.T)           # (N, n_hid)
 
-        # 输出层误差项（全量）
-        delta_o = sigmoid_deriv(o) * (y - o)           # (n_samples, n_output)
+        # 累积（均值）更新
+        W2 += lr * h.T @ g / len(X)
+        b2 += lr * g.mean(axis=0, keepdims=True)
+        W1 += lr * X.T @ e / len(X)
+        b1 += lr * e.mean(axis=0, keepdims=True)
 
-        # 隐藏层误差项（全量）
-        delta_h = sigmoid_deriv(h) * (delta_o @ W2.T)  # (n_samples, n_hidden)
-
-        # 累积梯度更新（取平均）
-        W2 += lr * h.T @ delta_o / len(X)
-        b2 += lr * delta_o.mean(axis=0, keepdims=True)
-        W1 += lr * X.T @ delta_h / len(X)
-        b1 += lr * delta_h.mean(axis=0, keepdims=True)
-
-    return W1, b1, W2, b2, loss_history
+    return W1, b1, W2, b2, loss_hist
 
 
 # ==========================================
-# 5. 训练与评估
+# 5. 训练 & 评估
 # ==========================================
 
-def evaluate(X, y, W1, b1, W2, b2, threshold=0.5):
-    """计算准确率"""
+def evaluate(X, y, W1, b1, W2, b2, thr=0.5):
     _, o = forward(X, W1, b1, W2, b2)
-    pred = (o >= threshold).astype(int)
-    acc = (pred == y).mean()
-    return acc, pred.flatten()
+    pred = (o >= thr).astype(int)
+    acc  = (pred == y).mean()
+    return acc, pred.flatten(), o.flatten()
 
-
-np.random.seed(42)
-N_HIDDEN = 5
-LR = 0.1
+N_HIDDEN   = 5
+LR         = 0.1
 MAX_EPOCHS = 5000
 
 print("\n" + "="*50)
-print("训练标准BP算法...")
-W1_s, b1_s, W2_s, b2_s, loss_std = standard_bp(
-    X, y, n_hidden=N_HIDDEN, lr=LR, max_epochs=MAX_EPOCHS, seed=42
-)
-acc_std, pred_std = evaluate(X, y, W1_s, b1_s, W2_s, b2_s)
-print(f"标准BP  | 最终损失: {loss_std[-1]:.6f} | 训练准确率: {acc_std*100:.1f}%")
+print("训练标准BP算法（逐样本更新）...")
+W1s, b1s, W2s, b2s, loss_std = standard_bp(X, y, N_HIDDEN, LR, MAX_EPOCHS)
+acc_std, pred_std, prob_std   = evaluate(X, y, W1s, b1s, W2s, b2s)
+print(f"  最终MSE: {loss_std[-1]:.6f}  |  训练准确率: {acc_std*100:.1f}%")
 
-print("\n训练累积BP算法...")
-W1_c, b1_c, W2_c, b2_c, loss_cum = cumulative_bp(
-    X, y, n_hidden=N_HIDDEN, lr=LR, max_epochs=MAX_EPOCHS, seed=42
-)
-acc_cum, pred_cum = evaluate(X, y, W1_c, b1_c, W2_c, b2_c)
-print(f"累积BP  | 最终损失: {loss_cum[-1]:.6f} | 训练准确率: {acc_cum*100:.1f}%")
+print("\n训练累积BP算法（批量累积更新）...")
+W1c, b1c, W2c, b2c, loss_cum = cumulative_bp(X, y, N_HIDDEN, LR, MAX_EPOCHS)
+acc_cum, pred_cum, prob_cum   = evaluate(X, y, W1c, b1c, W2c, b2c)
+print(f"  最终MSE: {loss_cum[-1]:.6f}  |  训练准确率: {acc_cum*100:.1f}%")
 
-# 打印预测详情
+# 控制台预测对比表
 print("\n" + "="*50)
-print("预测结果对比 (1=好瓜, 0=坏瓜):")
-print(f"{'样本':>4} | {'真实标签':>6} | {'标准BP预测':>8} | {'累积BP预测':>8}")
-print("-" * 38)
-for i in range(len(y)):
-    print(f"{i+1:>4} | {int(y[i,0]):>6} | {pred_std[i]:>8} | {pred_cum[i]:>8}")
-
-print("-" * 38)
-print(f"{'准确率':>4} | {'':>6} | {acc_std*100:>7.1f}% | {acc_cum*100:>7.1f}%")
-
-
-# ==========================================
-# 6. 可视化对比（共4张子图）
-# ==========================================
-
-# 获取各样本输出概率（用于后续图）
-_, prob_std = forward(X, W1_s, b1_s, W2_s, b2_s)
-_, prob_cum = forward(X, W1_c, b1_c, W2_c, b2_c)
-prob_std = prob_std.flatten()
-prob_cum = prob_cum.flatten()
+print("各样本预测结果对比（1=好瓜，0=坏瓜）：")
+print(f"{'编号':>4}  {'真实':>4}  {'标准BP':>6}  {'累积BP':>6}")
+print("-" * 30)
 labels = y.flatten().astype(int)
+for i in range(len(y)):
+    mark = "←错" if pred_std[i] != labels[i] or pred_cum[i] != labels[i] else ""
+    print(f"{i+1:>4}  {labels[i]:>4}  {pred_std[i]:>6}  {pred_cum[i]:>6}  {mark}")
+print("-" * 30)
+print(f"{'准确率':>4}        {acc_std*100:>5.1f}%  {acc_cum*100:>5.1f}%")
+
+
+# ==========================================
+# 6. 中文可视化（2×2 子图）
+# ==========================================
+
 sample_ids = np.arange(1, len(y) + 1)
+COLOR_STD  = '#2196F3'   # 蓝色 → 标准BP
+COLOR_CUM  = '#F44336'   # 红色 → 累积BP
 
 fig, axes = plt.subplots(2, 2, figsize=(14, 10))
-fig.suptitle('BP Algorithm Comparison on Watermelon Dataset 3.0',
-             fontsize=14, fontweight='bold', y=1.01)
+fig.suptitle('标准BP算法与累积BP算法对比\n（西瓜数据集3.0，单隐层网络）',
+             fontsize=15, fontweight='bold')
 
-COLOR_STD = '#2196F3'   # 蓝
-COLOR_CUM = '#F44336'   # 红
-
-# ── 图1: 损失曲线（对数坐标）──────────────────────────────
+# ── 子图①：训练误差曲线（对数坐标）──────────────────────
 ax1 = axes[0, 0]
-ax1.plot(loss_std, label='Standard BP (online)', color=COLOR_STD, linewidth=1.5, alpha=0.9)
-ax1.plot(loss_cum, label='Cumulative BP (batch)', color=COLOR_CUM, linewidth=1.5, alpha=0.9)
-ax1.set_xlabel('Epoch', fontsize=11)
-ax1.set_ylabel('MSE Loss (log scale)', fontsize=11)
-ax1.set_title('① Training Loss Curve', fontsize=12, fontweight='bold')
+ax1.plot(loss_std, color=COLOR_STD, linewidth=1.5, label='标准BP（逐样本更新）')
+ax1.plot(loss_cum, color=COLOR_CUM, linewidth=1.5, label='累积BP（批量更新）')
+ax1.set_yscale('log')
+ax1.set_xlabel('训练轮次（Epoch）', fontsize=11)
+ax1.set_ylabel('均方误差 MSE（对数坐标）', fontsize=11)
+ax1.set_title('① 训练误差曲线', fontsize=13, fontweight='bold')
 ax1.legend(fontsize=10)
 ax1.grid(True, alpha=0.3)
-ax1.set_yscale('log')
-ax1.annotate(f'Std BP final: {loss_std[-1]:.5f}',
-             xy=(MAX_EPOCHS, loss_std[-1]), xytext=(MAX_EPOCHS*0.6, loss_std[-1]*8),
+# 标注终值
+ax1.annotate(f'标准BP终值: {loss_std[-1]:.5f}',
+             xy=(MAX_EPOCHS-1, loss_std[-1]),
+             xytext=(MAX_EPOCHS*0.55, loss_std[-1]*10),
              arrowprops=dict(arrowstyle='->', color=COLOR_STD),
              color=COLOR_STD, fontsize=9)
-ax1.annotate(f'Cum BP final: {loss_cum[-1]:.5f}',
-             xy=(MAX_EPOCHS, loss_cum[-1]), xytext=(MAX_EPOCHS*0.6, loss_cum[-1]*0.3),
+ax1.annotate(f'累积BP终值: {loss_cum[-1]:.5f}',
+             xy=(MAX_EPOCHS-1, loss_cum[-1]),
+             xytext=(MAX_EPOCHS*0.55, loss_cum[-1]*0.25),
              arrowprops=dict(arrowstyle='->', color=COLOR_CUM),
              color=COLOR_CUM, fontsize=9)
 
-# ── 图2: 每个样本的预测概率对比 ──────────────────────────
+# ── 子图②：各样本预测概率对比 ────────────────────────────
 ax2 = axes[0, 1]
-width = 0.35
-x_pos = np.arange(len(sample_ids))
-bars1 = ax2.bar(x_pos - width/2, prob_std, width, label='Standard BP',
-                color=COLOR_STD, alpha=0.8, edgecolor='white')
-bars2 = ax2.bar(x_pos + width/2, prob_cum, width, label='Cumulative BP',
-                color=COLOR_CUM, alpha=0.8, edgecolor='white')
-ax2.axhline(0.5, color='gray', linestyle='--', linewidth=1, label='Threshold=0.5')
+w = 0.35
+xp = np.arange(len(sample_ids))
+bars1 = ax2.bar(xp - w/2, prob_std, w, color=COLOR_STD, alpha=0.8,
+                label='标准BP预测概率', edgecolor='white')
+bars2 = ax2.bar(xp + w/2, prob_cum, w, color=COLOR_CUM, alpha=0.8,
+                label='累积BP预测概率', edgecolor='white')
+ax2.axhline(0.5, color='gray', linestyle='--', linewidth=1.2, label='判决阈值 0.5')
 
-# 用颜色标记真实标签
-for i, (b1_, b2_) in enumerate(zip(bars1, bars2)):
-    fc = '#4CAF50' if labels[i] == 1 else '#FF9800'
-    b1_.set_edgecolor(fc)
-    b2_.set_edgecolor(fc)
-    b1_.set_linewidth(2)
-    b2_.set_linewidth(2)
+# 边框颜色：绿=好瓜 橙=坏瓜（真实标签）
+for i, (ba, bb) in enumerate(zip(bars1, bars2)):
+    ec = '#4CAF50' if labels[i] == 1 else '#FF9800'
+    for bar in (ba, bb):
+        bar.set_edgecolor(ec)
+        bar.set_linewidth(2.0)
 
-ax2.set_xticks(x_pos)
-ax2.set_xticklabels([str(i) for i in sample_ids], fontsize=8)
-ax2.set_xlabel('Sample Index', fontsize=11)
-ax2.set_ylabel('Predicted Probability', fontsize=11)
-ax2.set_title('② Predicted Probability per Sample\n(border: green=good, orange=bad)',
-              fontsize=12, fontweight='bold')
+ax2.set_xticks(xp)
+ax2.set_xticklabels([str(s) for s in sample_ids], fontsize=9)
+ax2.set_xlabel('样本编号', fontsize=11)
+ax2.set_ylabel('预测概率', fontsize=11)
+ax2.set_title('② 各样本预测概率对比\n（边框：绿色=好瓜，橙色=坏瓜）',
+              fontsize=13, fontweight='bold')
 ax2.legend(fontsize=9)
-ax2.set_ylim(0, 1.1)
+ax2.set_ylim(0, 1.15)
 ax2.grid(True, axis='y', alpha=0.3)
 
-# ── 图3: 收敛速度（达到损失阈值所需轮次）──────────────────
+# ── 子图③：收敛速度对比 ──────────────────────────────────
 ax3 = axes[1, 0]
 thresholds = np.logspace(-3, np.log10(max(loss_std[0], loss_cum[0])), 300)[::-1]
-arr_s = np.array(loss_std)
-arr_c = np.array(loss_cum)
-epochs_std_conv, epochs_cum_conv = [], []
+arr_s, arr_c = np.array(loss_std), np.array(loss_cum)
+ep_std, ep_cum = [], []
 for th in thresholds:
-    idx_s = np.where(arr_s <= th)[0]
-    idx_c = np.where(arr_c <= th)[0]
-    epochs_std_conv.append(idx_s[0] + 1 if len(idx_s) else MAX_EPOCHS)
-    epochs_cum_conv.append(idx_c[0] + 1 if len(idx_c) else MAX_EPOCHS)
+    is_ = np.where(arr_s <= th)[0]
+    ic_ = np.where(arr_c <= th)[0]
+    ep_std.append(is_[0] + 1 if len(is_) else MAX_EPOCHS)
+    ep_cum.append(ic_[0] + 1 if len(ic_) else MAX_EPOCHS)
 
-ax3.plot(thresholds, epochs_std_conv, label='Standard BP', color=COLOR_STD, linewidth=2)
-ax3.plot(thresholds, epochs_cum_conv, label='Cumulative BP', color=COLOR_CUM, linewidth=2)
-ax3.fill_between(thresholds, epochs_std_conv, epochs_cum_conv,
-                 where=[s < c for s, c in zip(epochs_std_conv, epochs_cum_conv)],
-                 alpha=0.15, color=COLOR_STD, label='Std BP faster region')
-ax3.set_xlabel('Loss Threshold (lower = harder)', fontsize=11)
-ax3.set_ylabel('Epochs to Reach Threshold', fontsize=11)
-ax3.set_title('③ Convergence Speed Comparison', fontsize=12, fontweight='bold')
+ax3.plot(thresholds, ep_std, color=COLOR_STD, linewidth=2, label='标准BP')
+ax3.plot(thresholds, ep_cum, color=COLOR_CUM, linewidth=2, label='累积BP')
+ax3.fill_between(thresholds, ep_std, ep_cum,
+                 where=[s < c for s, c in zip(ep_std, ep_cum)],
+                 color=COLOR_STD, alpha=0.12, label='标准BP更快区域')
 ax3.set_xscale('log')
 ax3.invert_xaxis()
+ax3.set_xlabel('损失阈值（越小越难收敛）', fontsize=11)
+ax3.set_ylabel('达到阈值所需轮次', fontsize=11)
+ax3.set_title('③ 收敛速度对比', fontsize=13, fontweight='bold')
 ax3.legend(fontsize=10)
 ax3.grid(True, alpha=0.3)
 
-# ── 图4: 准确率 & 最终损失柱状图汇总 ──────────────────────
+# ── 子图④：准确率与最终损失汇总 ─────────────────────────
 ax4 = axes[1, 1]
-metrics = ['Accuracy (%)', 'Final MSE (×100)']
-vals_std = [acc_std * 100, loss_std[-1] * 100]
-vals_cum = [acc_cum * 100, loss_cum[-1] * 100]
-x_m = np.arange(len(metrics))
-b1 = ax4.bar(x_m - 0.2, vals_std, 0.38, label='Standard BP', color=COLOR_STD, alpha=0.85)
-b2 = ax4.bar(x_m + 0.2, vals_cum, 0.38, label='Cumulative BP', color=COLOR_CUM, alpha=0.85)
-
-for bar, val in zip(list(b1) + list(b2), vals_std + vals_cum):
-    ax4.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.5,
-             f'{val:.2f}', ha='center', va='bottom', fontsize=10, fontweight='bold')
-
-ax4.set_xticks(x_m)
+metrics   = ['训练准确率 (%)', '最终MSE (×100)']
+vals_std  = [acc_std * 100, loss_std[-1] * 100]
+vals_cum  = [acc_cum * 100, loss_cum[-1] * 100]
+xm = np.arange(len(metrics))
+bar_s = ax4.bar(xm - 0.22, vals_std, 0.4, label='标准BP', color=COLOR_STD, alpha=0.85)
+bar_c = ax4.bar(xm + 0.22, vals_cum, 0.4, label='累积BP', color=COLOR_CUM, alpha=0.85)
+for bar, val in zip(list(bar_s) + list(bar_c), vals_std + vals_cum):
+    ax4.text(bar.get_x() + bar.get_width()/2,
+             bar.get_height() + 0.3,
+             f'{val:.2f}', ha='center', va='bottom',
+             fontsize=11, fontweight='bold')
+ax4.set_xticks(xm)
 ax4.set_xticklabels(metrics, fontsize=11)
-ax4.set_ylabel('Value', fontsize=11)
-ax4.set_title('④ Final Performance Summary', fontsize=12, fontweight='bold')
+ax4.set_ylabel('数值', fontsize=11)
+ax4.set_title('④ 最终性能对比', fontsize=13, fontweight='bold')
 ax4.legend(fontsize=10)
-ax4.grid(True, axis='y', alpha=0.3)
 ax4.set_ylim(0, max(vals_std + vals_cum) * 1.2)
+ax4.grid(True, axis='y', alpha=0.3)
 
 plt.tight_layout()
 plt.savefig('bp_comparison.png', dpi=150, bbox_inches='tight')
@@ -342,17 +309,13 @@ plt.show()
 # 7. 算法特性总结
 # ==========================================
 print("\n" + "="*50)
-print("算法特性对比总结:")
-print(f"  标准BP (在线/随机):")
-print(f"    - 每个样本更新一次权重，参数更新频繁")
-print(f"    - 损失曲线波动较大，但可能更快跳出局部极小")
-print(f"    - 适合大数据集（流式学习）")
-print(f"    - 最终MSE损失: {loss_std[-1]:.6f}")
-print(f"    - 训练准确率: {acc_std*100:.1f}%")
+print("算法对比总结：")
+print("  【标准BP — 逐样本更新】")
+print(f"    每处理一个样本即更新权重，每轮更新 {n_samples} 次")
+print(f"    损失曲线波动较大，但可快速逃离局部极小")
+print(f"    最终MSE = {loss_std[-1]:.6f}，训练准确率 = {acc_std*100:.1f}%")
 print()
-print(f"  累积BP (批量):")
-print(f"    - 所有样本梯度累积后统一更新，曲线更平滑")
-print(f"    - 每轮计算量更大，但参数更新更稳定")
-print(f"    - 更容易收敛到全局最优（凸问题）")
-print(f"    - 最终MSE损失: {loss_cum[-1]:.6f}")
-print(f"    - 训练准确率: {acc_cum*100:.1f}%")
+print("  【累积BP — 批量累积更新】")
+print(f"    遍历全部样本后统一更新一次，每轮仅更新 1 次")
+print(f"    损失曲线平滑单调，参数更新更稳定")
+print(f"    最终MSE = {loss_cum[-1]:.6f}，训练准确率 = {acc_cum*100:.1f}%")
